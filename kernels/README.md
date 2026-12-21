@@ -49,3 +49,29 @@ Cost of the stages in v3 (same shape): INT8 scores 5.7 ms, P x V 5.0 ms, softmax
 1. Close the remaining 2.5x to oneDNN: several query blocks per sub-group so key and value tiles are loaded once for 16 or 24 rows, softmax over 32 or 64 keys per max update, and a look at the generated EU code for the products.
 2. Tails (tokens not a multiple of 16), masks, separate query and key counts.
 3. Bind to PyTorch XPU tensors (same SYCL queue), then wire into WanGP as an attention mode.
+
+### Update, same night: parity with oneDNN
+
+`sycl/attention_proto.cpp` is now v5. Build with `-DQB=2` (the default) and run with the device compiler option for 256 registers:
+
+    icpx -fsycl -O3 sycl/attention_proto.cpp -o attention_proto
+    SYCL_PROGRAM_COMPILE_OPTIONS="-cl-intel-256-GRF-per-thread" ONEAPI_DEVICE_SELECTOR=level_zero:0 ./attention_proto
+
+8 heads x 28,800 tokens, head dim 128 (oneDNN's fused SDPA at 96 TFLOPS would take about 35 ms):
+
+| Version | Time | Rate |
+|---|---|---|
+| v3 (one query block, softmax through local memory) | 87 ms | 39 TFLOPS |
+| v4: two query blocks per sub-group, loops unrolled, 256 registers | 52 ms | 65 |
+| v5: softmax on the tile registers | 36.6 ms | 92 |
+
+Stages of v4/v5 at this shape: INT8 scores 8.5 ms (200 TOPS), P x V 21.5 ms (79 TFLOPS), softmax 21 ms through local memory and 6.6 ms on registers.
+
+What made the difference:
+
+- Each `joint_matrix_mad` on an 8-row tile is one `dpas.8x8` instruction, run by the XMX unit like a send. Throughput comes from keeping several independent products in flight: two query blocks share every key and value tile.
+- Arrays of joint matrices indexed by a loop variable are put in private memory (7 KB per thread) unless every loop over them is unrolled (`#pragma unroll`). With that and `-cl-intel-256-GRF-per-thread` two blocks fit in registers; three do not yet (67 TFLOPS), four spill badly.
+- `joint_matrix_apply` without coordinates is cheap: a work-item owns one column of an 8 x 16 tile, its 8 elements in row order, so a counter inside the lambda is the row. Scores are read, probabilities written and accumulators rescaled in registers, with no local memory.
+- Do not name a macro RM: SYCL headers use it.
+- Read the EU code with `SYCL_DUMP_IMAGES=1`, then `ocloc compile -spirv_input -device bmg` and `ocloc disasm`; `.ze_info` shows grf_count and private_size.
+- Larger FP16 tiles are fast once the accumulator is FP16: 32x32x64 reaches 82 TFLOPS and 32x16x64 59-87 in a plain GEMM where 8x16x16 gets 11-26. Not yet used in the kernel.
