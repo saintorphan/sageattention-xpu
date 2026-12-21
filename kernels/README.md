@@ -84,3 +84,24 @@ What made the difference:
 - Ablation of v5 at this shape: value product 15.2 ms, INT8 scores about 8.5 ms, max reductions 5.3 ms, exp 1.5 ms, the rest of the softmax (extracting scores, converting, inserting probabilities, row sums) about 6 ms. The loop body is about 800 EU instructions per step around 24 dpas, most of them moves.
 - `-DSKIP=-16.6f` skips the value product of a step whose probabilities are all below FP16's smallest value (the same reduction decides). No effect on random data, where a step of 256 scores almost always has one near its row's maximum; to be measured on real activations.
 - Tried and dropped: a third query block (registers: 86 TFLOPS with query tiles reloaded, a spill without), loading one key chunk at a time (slower, 78), value tiles stored contiguously (slower, 58), INT8 for the value product with error diffusion on UINT8 probabilities (`sycl/attention_int8pv.cpp`: correct, but 52 TFLOPS at one block, a spill at two, and 3.4% error on diffuse rows).
+
+### Real activations, skip, and two dead ends (2026-12-21)
+
+Inputs of three self-attention calls of a MiniMax H3 run (block 5 of step 1, and calls 225 and 380 of 400; 8 of 56 heads, 29,010 tokens, captured with `tools/dump_attention.py`) run through `sycl/attention_real.cpp`, checked on sampled rows against float64 attention computed from the model's own q, k, v. oneDNN's fused SDPA takes about 34 ms at this shape and PyTorch's bf16 result is 0.14% (relative L1) from the reference.
+
+| Variant | Time (three calls) | Relative L1 error |
+|---|---|---|
+| dense, one key scale per head | 35.1 - 37.6 ms | 1.4 - 1.6% |
+| dense, one scale per key (`-DKEYSCALE`) | 36.0 - 38.2 ms | 1.2 - 1.5% |
+| `-DSKIP=-7` | 31.8 - 35.3 ms | 1.2 - 1.4% |
+| `-DSKIP=-5` | 27.3 - 30.8 ms | 1.3 - 2.1% |
+| `-DSKIP=-4` | 24.3 - 27.4 ms | 2.2 - 3.5% |
+| `-DSKIP=-3` | 21.2 - 23.7 ms | 4.6 - 6.6% |
+
+- The error of the dense kernel is the INT8 score quantization (cosine 0.9999 to the reference). A scale per key costs one load per step, because a work-item owns one key column. Centring the keys per head (`-DKMEAN`) changes nothing here.
+- **The skip never ran before this commit**: the step maximum started at -1, so it could not fall under a threshold. The earlier line "no effect on random data" was a measurement of nothing.
+- A step (16 keys x 16 query rows) is skipped when every score is more than SKIP under its row's running maximum. A single row has 64 - 82% of its steps under -7, but 16 rows rarely agree, so the useful thresholds are high: at -5 the kernel is 10 - 25% faster than oneDNN for a small rise in error. What threshold a video tolerates has to be judged on frames, not on this number.
+- Skipping per query block (8 rows) instead of per step is slower: the conditional products cost 6 ms dense and the error at a given threshold is higher.
+- Cache blocking, dead end. Wrapping the key index to 256 keys makes the dense kernel 27 ms instead of 35, so about 8 ms is tile loads missing the nearest cache. Two ways to block were tried: loops over key chunks inside the kernel (the compiler puts every tile in thread memory as soon as the tile code sits inside a second runtime loop: 10x slower, also with the loops written out by a generator), and one kernel launch per chunk of keys with the accumulators parked in memory between launches (`sycl/attention_chunked.cpp`: 39.9 ms at 2,048 keys per launch, 55 ms at 256; reloading 16 accumulator tiles and 8 query tiles per group costs more than the cache gives back).
+- Compiler lesson: a tile that is loaded whole and stored whole in the same kernel goes to thread memory (`private_size` 10 KB); loading it whole and writing it out through `joint_matrix_apply` does not.
+- Issuing the score products of step j + 1 before the softmax of step j (software pipelining) changes nothing: 35.0 ms.

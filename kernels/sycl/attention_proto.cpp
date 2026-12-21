@@ -80,7 +80,7 @@ event attention(queue& q, const int8_t* Q8, const float* qs, const int8_t* Kp, c
           }
         }
         // a work-item owns one key (column) of a tile, its TM elements in row order: the softmax runs on the registers, SIMD across the sub-group
-        float x[QB][TM], over = -1.0f;
+        float x[QB][TM], over = -1e30f;
         #pragma unroll
         for (size_t b = 0; b < QB; b++) {
           size_t i = 0; joint_matrix_apply(sg, s[b], [&](int32_t& e) { x[b][i] = (float)e * sc[b][i]; over = sycl::fmax(over, x[b][i] - m[b][i]); i++; });
