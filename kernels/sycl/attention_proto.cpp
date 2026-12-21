@@ -10,6 +10,9 @@
 #ifndef EXPF
 #define EXPF sycl::native::exp
 #endif
+#ifndef LOGIT
+#define LOGIT 1.0f
+#endif
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <chrono>
@@ -36,13 +39,17 @@ event attention(queue& q, const int8_t* Q8, const float* qs, const int8_t* Kp, c
     cgh.parallel_for(nd_range<2>({H * blocks, SG}, {1, SG}), [=](nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
       sub_group sg = it.get_sub_group();
       const size_t g = it.get_global_id(0), h = g / blocks, m0 = (g % blocks) * TM * QB, col = it.get_local_id(1);
+      #ifndef QRELOAD
       joint_matrix<sub_group, int8_t, use::a, TM, 32, layout::row_major> qa[QB][KC];
+#endif
       joint_matrix<sub_group, acc_t, use::accumulator, TM, TN> o[QB][VT];
       float m[QB][TM], l[QB][TM], sc[QB][TM];
       #pragma unroll
       for (size_t b = 0; b < QB; b++) {
+#ifndef QRELOAD
         #pragma unroll
         for (size_t c = 0; c < KC; c++) joint_matrix_load(sg, qa[b][c], gp(Q8 + (h * N + m0 + b * TM) * D + c * 32), D);
+#endif
         #pragma unroll
         for (size_t t = 0; t < VT; t++) joint_matrix_fill(sg, o[b][t], acc_t(0.0f));
         #pragma unroll
@@ -61,28 +68,44 @@ event attention(queue& q, const int8_t* Q8, const float* qs, const int8_t* Kp, c
           for (size_t b = 0; b < QB; b++) {
             joint_matrix_fill(sg, s[b], 0);
             #pragma unroll
-            for (size_t c = 0; c < KC; c++) joint_matrix_mad(sg, s[b], qa[b][c], kb[c], s[b]);
+            for (size_t c = 0; c < KC; c++) {
+#ifdef QRELOAD
+              joint_matrix<sub_group, int8_t, use::a, TM, 32, layout::row_major> qt;
+              joint_matrix_load(sg, qt, gp(Q8 + (h * N + m0 + b * TM) * D + c * 32), D);
+              joint_matrix_mad(sg, s[b], qt, kb[c], s[b]);
+#else
+              joint_matrix_mad(sg, s[b], qa[b][c], kb[c], s[b]);
+#endif
+            }
           }
         }
         // a work-item owns one key (column) of a tile, its TM elements in row order: the softmax runs on the registers, SIMD across the sub-group
+        float x[QB][TM], over = -1.0f;
         #pragma unroll
         for (size_t b = 0; b < QB; b++) {
-          float x[TM], nm[TM]; bool grew = false;
-          { size_t i = 0; joint_matrix_apply(sg, s[b], [&](int32_t& e) { x[i] = (float)e * sc[b][i]; i++; }); }
+          size_t i = 0; joint_matrix_apply(sg, s[b], [&](int32_t& e) { x[b][i] = (float)e * sc[b][i]; over = sycl::fmax(over, x[b][i] - m[b][i]); i++; });
+        }
+        const float top = reduce_over_group(sg, over, maximum<float>());
+#ifdef SKIP
+        if (top < SKIP) continue;   // every probability of the step under exp(SKIP) of its row's maximum: nothing FP16 can hold
+#endif
+        if (top > 0.0f) {  // a score above its row's maximum, anywhere in the step: one reduction instead of one per row
           #pragma unroll
-          for (size_t r = 0; r < TM; r++) {
-            nm[r] = sycl::fmax(m[b][r], reduce_over_group(sg, x[r], maximum<float>()));
-            grew = grew || nm[r] > m[b][r];
-          }
-          if (grew) {  // the same for every work-item: m comes from group reductions
+          for (size_t b = 0; b < QB; b++) {
             float al[TM];
             #pragma unroll
-            for (size_t r = 0; r < TM; r++) { al[r] = sycl::exp(m[b][r] - nm[r]); l[b][r] *= al[r]; m[b][r] = nm[r]; }
+            for (size_t r = 0; r < TM; r++) {
+              const float nm = sycl::fmax(m[b][r], reduce_over_group(sg, x[b][r], maximum<float>()));
+              al[r] = sycl::exp(m[b][r] - nm); l[b][r] *= al[r]; m[b][r] = nm;
+            }
             #pragma unroll
             for (size_t t = 0; t < VT; t++) { size_t i = 0; joint_matrix_apply(sg, o[b][t], [&](acc_t& e) { e = acc_t((float)e * al[i]); i++; }); }
           }
+        }
+        #pragma unroll
+        for (size_t b = 0; b < QB; b++) {
           joint_matrix_fill(sg, p[b], pv_t(0.0f));
-          { size_t i = 0; joint_matrix_apply(sg, p[b], [&](pv_t& e) { const float pr = EXPF(x[i] - m[b][i]); l[b][i] += pr; e = (pv_t)pr; i++; }); }
+          size_t i = 0; joint_matrix_apply(sg, p[b], [&](pv_t& e) { const float pr = EXPF(x[b][i] - m[b][i]); l[b][i] += pr; e = (pv_t)pr; i++; });
         }
         #pragma unroll
         for (size_t t = 0; t < VT; t++) {
@@ -111,7 +134,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(1); std::uniform_int_distribution<int> u8(-127, 127); std::normal_distribution<float> nd(0, 1);
     std::vector<int8_t> hq(H * N * D), hk(H * N * D), hkp(H * N * D); std::vector<float> hqs(H * N), hks(H), ho(H * N * D); std::vector<pv_t> hv(H * N * D);
     for (auto& x : hq) x = (int8_t)u8(rng); for (auto& x : hk) x = (int8_t)u8(rng); for (auto& x : hv) x = pv_t(nd(rng));
-    for (auto& x : hqs) x = 0.004f + 0.002f * std::abs(nd(rng)); for (auto& x : hks) x = 0.02f;   // logits of a few units: a peaked, not degenerate, softmax
+    for (auto& x : hqs) x = LOGIT * (0.004f + 0.002f * std::abs(nd(rng))); for (auto& x : hks) x = 0.02f;   // logits of a few units: a peaked, not degenerate, softmax
     for (size_t h = 0; h < H; h++) for (size_t n = 0; n < N; n++) for (size_t d = 0; d < D; d++)
       hkp[h * N * D + (n / TN) * (D * TN) + (d / 4) * (TN * 4) + (n % TN) * 4 + d % 4] = hk[(h * N + n) * D + d];
     int8_t* Q8 = malloc_device<int8_t>(H * N * D, q); int8_t* Kp = malloc_device<int8_t>(H * N * D, q); pv_t* V = malloc_device<pv_t>(H * N * D, q);
@@ -140,7 +163,6 @@ int main(int argc, char** argv) {
     std::cout << "\n";
     free(Q8, q); free(Kp, q); free(V, q); free(qs, q); free(ks, q); free(O, q);
   };
-  if (STAGE == 5) run(2, 4032, true, 2);
-  run(8, 28800, false, 3);
+  run(2, 4032, true, 2);
   run(8, 28800, false, 3);
 }

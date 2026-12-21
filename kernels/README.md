@@ -75,3 +75,12 @@ What made the difference:
 - Do not name a macro RM: SYCL headers use it.
 - Read the EU code with `SYCL_DUMP_IMAGES=1`, then `ocloc compile -spirv_input -device bmg` and `ocloc disasm`; `.ze_info` shows grf_count and private_size.
 - Larger FP16 tiles are fast once the accumulator is FP16: 32x32x64 reaches 82 TFLOPS and 32x16x64 59-87 in a plain GEMM where 8x16x16 gets 11-26. Not yet used in the kernel.
+
+### v6: one reduction per step, optional skip (same night)
+
+8 heads x 28,800 tokens, measured back to back: oneDNN's fused SDPA (PyTorch XPU, bf16) 33.9 ms, 100 TFLOPS; this kernel 34.8 ms, 97.6 TFLOPS (`-DQB=2`, 256 registers), error 7.7e-4 against float64.
+
+- The online softmax checked every row's maximum at every step: 8 group reductions per query block, 5.3 ms of 36.8. Now each work-item tracks how far its scores exceed their row's maximum and one reduction per step decides whether any row needs the full update.
+- Ablation of v5 at this shape: value product 15.2 ms, INT8 scores about 8.5 ms, max reductions 5.3 ms, exp 1.5 ms, the rest of the softmax (extracting scores, converting, inserting probabilities, row sums) about 6 ms. The loop body is about 800 EU instructions per step around 24 dpas, most of them moves.
+- `-DSKIP=-16.6f` skips the value product of a step whose probabilities are all below FP16's smallest value (the same reduction decides). No effect on random data, where a step of 256 scores almost always has one near its row's maximum; to be measured on real activations.
+- Tried and dropped: a third query block (registers: 86 TFLOPS with query tiles reloaded, a spill without), loading one key chunk at a time (slower, 78), value tiles stored contiguously (slower, 58), INT8 for the value product with error diffusion on UINT8 probabilities (`sycl/attention_int8pv.cpp`: correct, but 52 TFLOPS at one block, a spill at two, and 3.4% error on diffuse rows).
