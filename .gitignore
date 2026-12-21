@@ -4,3 +4,4 @@ __pycache__/
 build/
 dist/
 .venv/
+src/sageattention_xpu/libsage_xpu.so

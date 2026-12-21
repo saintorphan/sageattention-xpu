@@ -105,3 +105,23 @@ Inputs of three self-attention calls of a MiniMax H3 run (block 5 of step 1, and
 - Cache blocking, dead end. Wrapping the key index to 256 keys makes the dense kernel 27 ms instead of 35, so about 8 ms is tile loads missing the nearest cache. Two ways to block were tried: loops over key chunks inside the kernel (the compiler puts every tile in thread memory as soon as the tile code sits inside a second runtime loop: 10x slower, also with the loops written out by a generator), and one kernel launch per chunk of keys with the accumulators parked in memory between launches (`sycl/attention_chunked.cpp`: 39.9 ms at 2,048 keys per launch, 55 ms at 256; reloading 16 accumulator tiles and 8 query tiles per group costs more than the cache gives back).
 - Compiler lesson: a tile that is loaded whole and stored whole in the same kernel goes to thread memory (`private_size` 10 KB); loading it whole and writing it out through `joint_matrix_apply` does not.
 - Issuing the score products of step j + 1 before the softmax of step j (software pipelining) changes nothing: 35.0 ms.
+
+### PyTorch binding and first WanGP run (2026-12-21)
+
+`kernels/sycl/sage_xpu.cpp` is the kernel as a shared library (`tools/build.sh`), `sageattention_xpu.sycl.attention(q, k, v, scale=None, skip=None)` calls it on PyTorch XPU tensors through ctypes: PyTorch hands out its SYCL queue (`torch.xpu.current_stream().sycl_queue`) and USM pointers (`tensor.data_ptr()`), so the library needs no libtorch. FP16 or BF16, head dimension 128, any token counts (keys padded to 16 and masked through a negative key scale, query rows padded to 16 and not written), separate query and key counts, `grf_size<256>` as a kernel property instead of the environment variable.
+
+Two things only real data showed:
+
+- **FP16 accumulators overflow on flat attention.** The accumulators hold the sum before normalization; a row that attends evenly to 29,010 keys sums thousands of values. The first WanGP clips were black. Fix: the mean of the values over the keys of each head is taken out before the product and added back after (exact, since a row's probabilities sum to one), plus a gain check every 8 steps that divides a row's accumulators and later probabilities by 64 once its sum has grown. A test with flat rows over values of mean 30 went from 5% error (gain only) to 5e-5 (centred).
+- **Preparation costs as much as the skip saves.** Quantizing and packing q, k, v is 6 ms of 43 at 8 heads x 28,800 (the kernel itself 37, PyTorch's SDPA 35.6).
+
+MiniMax H3, 243 frames, 8 steps, same seed, against PyTorch SDPA at 23.1 s per step (before the two-stage mean, which takes about 0.2 s per step off):
+
+| Attention | s per step | Clip |
+|---|---|---|
+| PyTorch SDPA (oneDNN) | 23.1 | reference |
+| this kernel, dense | 26.2 | coherent, same scene, details differ |
+| skip -5 | 23.4 | coherent, details differ more |
+| skip -4 | 22.3 | coherent, wall colour drifts from the reference |
+
+So: correct and usable end to end, not yet a speed-up worth its error. What would change that: quantizing inside the step that produces q and k (norm + RoPE) instead of in a separate pass, and query rows grouped so that the 16 rows of a group agree on which keys matter (a single row has 64 - 82% of its steps under -7, a group of 16 almost none).
