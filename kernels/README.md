@@ -125,3 +125,13 @@ MiniMax H3, 243 frames, 8 steps, same seed, against PyTorch SDPA at 23.1 s per s
 | skip -4 | 22.3 | coherent, wall colour drifts from the reference |
 
 So: correct and usable end to end, not yet a speed-up worth its error. What would change that: quantizing inside the step that produces q and k (norm + RoPE) instead of in a separate pass, and query rows grouped so that the 16 rows of a group agree on which keys matter (a single row has 64 - 82% of its steps under -7, a group of 16 almost none).
+
+### Where the attention kernel ends (2026-12-21)
+
+Three measurements on the captured MiniMax inputs close the question of beating oneDNN's SDPA with this design on this model.
+
+- **Scaling.** The standalone kernel is 34.7 ms at 8 heads and 258.7 ms at 56 (PyTorch SDPA: 34.2 and 250.9). The library version is about 10% slower than the standalone one (key scales, gain checks, BF16 output, padding guards) and adds 29 ms of preparation at 56 heads: 314 ms.
+- **Reordering does not rescue the skip** (`tools/experiments/group_exp.py`, `perm_exp.py`). Sorting keys by k-means cluster and queries by their best cluster lowers the share of 16 x 16 tiles with a score within 5 of its row's maximum from 28 - 57% to 25 - 32%, but the kernel only goes from 35 - 39 ms to 34 - 36 ms at skip -5: a skipped step still pays for its INT8 scores and their extraction, which is more than half of a step.
+- **A sparse kernel that skips the scores too has little room** (`tools/experiments/sel_exp.py`). MiniMax's self-attention is diffuse: an oracle that knows the true scores still has to compute 45 - 56% of them to keep everything within 5 of the row maximum. A centroid test that computes 40% loses 3% of the probability mass on average and 10 - 16% on the worst 1% of rows; at 25% it loses 8% and 30%.
+
+So on this card and this model the dense oneDNN kernel is already close to what the XMX units give, and thresholded or clustered sparsity buys at most 10 - 15% of attention time for a visible change in the output. PyTorch's SDPA stays the attention path in the WanGP fork; this kernel stays as a working, tested joint_matrix reference (INT8 scores, FP16 values, online softmax on registers) and as the way to call SYCL kernels on PyTorch XPU tensors without libtorch.
