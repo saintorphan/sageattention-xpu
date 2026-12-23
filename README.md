@@ -13,9 +13,18 @@ idea should pay off there.
 |---|---|
 | API (`sageattn`, same call as SageAttention) | done |
 | Reference backend (plain PyTorch, slow, exact algorithm) | done, tested against SDPA |
-| Benchmark (SDPA baseline vs backends, WanGP shapes) | done |
+| SYCL dense kernel (`kernels/sycl/sage_xpu.cpp`, `sageattention_xpu.sycl.attention`) | works; at MiniMax H3's size 309 ms against 254 ms for SDPA, so not faster than SDPA yet |
+| SYCL Veda block-sparse kernel (`kernels/sycl/veda_attend.cpp`, `sageattention_xpu.veda.attend`) | works, used by WanGP's MiniMax H3 Veda on Intel GPUs |
 | triton-xpu kernel | not started |
-| SYCL kernel | only if Triton falls short |
+
+Veda at MiniMax H3's size (29,056 tokens, 56 heads, head size 128) on an Arc Pro B70, `bench/bench_veda.py`:
+
+| Tiles kept | 100 % | 50 % | 25 % | 10 % |
+|---|---|---|---|---|
+| ms (SDPA dense: 254) | 416 | 221 | 121 | 61 |
+
+About 1 % relative error against exact attention under the same mask (0.6-0.8 % on real H3 activations). End to end in
+WanGP (Singularity v1.3 with the Veda predictor, 243 frames 832x480, 4 steps): 71 s of denoising against 87 s with SDPA.
 
 ## Baseline (2026-12-20)
 
@@ -45,11 +54,24 @@ place against this baseline, and the share of a Wan step spent in attention deci
 4. SYCL-TLA / ESIMD only if Triton plateaus.
 5. Publish as a pip package that WanGP (and others) can import the way they import `sageattention`.
 
+## Install
+
+Needs PyTorch for XPU and Intel oneAPI DPC++ (the 2026.2 compiler, the runtime PyTorch XPU ships with) for the SYCL kernels:
+
+```sh
+pip install torch --index-url https://download.pytorch.org/whl/xpu
+pip install -e .
+tools/build.sh          # builds src/sageattention_xpu/libsage_xpu.so; without it Veda falls back to the slow PyTorch reference
+```
+
 ## Use
 
 ```python
 from sageattention_xpu import sageattn
 out = sageattn(q, k, v, tensor_layout="HND", is_causal=False)   # q, k, v: [B, H, N, D]
+
+from sageattention_xpu.veda import attend                       # block-sparse, see the contract in veda.py
+out = attend(q, k, v, index, count, valid_count)
 ```
 
 ## Develop
@@ -59,6 +81,7 @@ pip install torch --index-url https://download.pytorch.org/whl/xpu
 pip install -e ".[test]"
 pytest
 python bench/bench_attention.py
+python bench/bench_veda.py
 ```
 
 ## Credits
